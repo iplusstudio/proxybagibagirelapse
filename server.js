@@ -1,10 +1,33 @@
 // File: server.js - Multi-Platform Donation Server (Saweria, Sociabuzz, BagiBagi)
 // Menggunakan Roblox Open Cloud MessagingService API - Direct Send (No Queue)
 
+// Baca file .env saat dijalankan di komputer (di Vercel pakai Environment Variables)
+try {
+  process.loadEnvFile();
+} catch {}
+
 const express = require("express");
+const crypto = require("crypto");
 const app = express();
 
 app.use(express.json());
+
+// Semua request POST wajib membawa ?secret=WEBHOOK_SECRET (anti donasi palsu)
+app.use((req, res, next) => {
+  if (req.method !== "POST") return next();
+
+  const expected = Buffer.from(process.env.WEBHOOK_SECRET || "");
+  const given = Buffer.from(String(req.query.secret || ""));
+
+  if (
+    expected.length === 0 ||
+    expected.length !== given.length ||
+    !crypto.timingSafeEqual(expected, given)
+  ) {
+    return res.status(401).json({ success: false, error: "Unauthorized" });
+  }
+  next();
+});
 
 // ============================================
 // KONFIGURASI - SESUAIKAN DENGAN SETTING KAMU
@@ -12,12 +35,10 @@ app.use(express.json());
 const CONFIG = {
   // Roblox Open Cloud API Key (buat di https://create.roblox.com/credentials)
   // Pastikan API Key punya permission: messaging-service:publish
-  ROBLOX_API_KEY:
-    process.env.ROBLOX_API_KEY ||
-    "8b5Uy7tQPkuCzMYh6e8z5+GrxdH5ZmQY2dsoFe3Giyl71CMpZXlKaGJHY2lPaUpTVXpJMU5pSXNJbXRwWkNJNkluTnBaeTB5TURJeExUQTNMVEV6VkRFNE9qVXhPalE1V2lJc0luUjVjQ0k2SWtwWFZDSjkuZXlKaGRXUWlPaUpTYjJKc2IzaEpiblJsY201aGJDSXNJbWx6Y3lJNklrTnNiM1ZrUVhWMGFHVnVkR2xqWVhScGIyNVRaWEoyYVdObElpd2lZbUZ6WlVGd2FVdGxlU0k2SWpoaU5WVjVOM1JSVUd0MVEzcE5XV2cyWlRoNk5TdEhjbmhrU0RWYWJWRlpNbVJ6YjBabE0wZHBlV3czTVVOTmNDSXNJbTkzYm1WeVNXUWlPaUk1TVRnd05ESXpNRE13SWl3aVpYaHdJam94TnprNE5EUTVOak0zTENKcFlYUWlPakUzT1RnME5EWXdNemNzSW01aVppSTZNVGM1T0RRME5qQXpOMzAuWWMwR0VnX1E2bE4yYTJlUU1iQlI4R29UYXBRWDk2VGx1c194d2NjYVA0YXA3X1JWZ1FRUFo4aXRFQmxUVWwzZTdReUFFcW1CSUZTRmZqVVlldTl0eGVMcWF3dzQ4a1hobmdfaU82SVhMUzdOZzZzOGh5aVNCMGpXZnpjYkFjTjFGR1hUMkN4dkNxQmR4b0o1ZFk1cUxHMFk2MzRLblZiNy0tYlozbjQtLUIxTzkzSFo3QkRNNU5sa09GVlYzVmxVV0RWQ2pYcTZQTlNkeGJDYWFDLXY5MHBqeC1OLTN1MWMwME1MY1N1Zjd0Y2JOOHAwZjl2VVRKeWJwanJ1Rm5mcmtBOVo2Wnd1WVNlSFJaU211OWxCOEE0QUx4WVdJalZyaEtSVUNOcDIwc19pMXdIS05LMUZ2M1NBM2EwZHFWVnUwTjdwc1NLRGZfcjRzRTBQZk9KQnZn",
+  ROBLOX_API_KEY: process.env.ROBLOX_API_KEY,
 
   // Universe ID dari game kamu (bukan Place ID!)
-  UNIVERSE_ID: process.env.UNIVERSE_ID || "10791830989",
+  UNIVERSE_ID: process.env.UNIVERSE_ID,
 
   // Topic name untuk MessagingService (harus sama dengan di Roblox script)
   MESSAGING_TOPIC: "DonationNotif",
@@ -362,3 +383,5 @@ app.listen(PORT, () => {
   console.log("✅ Ready to receive donations!");
   console.log("🚀 ===============================================");
 });
+
+module.exports = app;
