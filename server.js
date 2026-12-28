@@ -1,387 +1,125 @@
-// File: server.js - Multi-Platform Donation Server (Saweria, Sociabuzz, BagiBagi)
-// Menggunakan Roblox Open Cloud MessagingService API - Direct Send (No Queue)
+// Server donasi BagiBagi -> Roblox. Panduan: SETUP_GUIDE.md
+// Token dan API key JANGAN ditulis di file ini. Isi di Vercel > Settings > Environment Variables.
+//
+// BagiBagi calls /webhook/bagibagi for every donation. Donations with the right secret or signature are added to the game's own
+// data stores through Roblox Open Cloud, each transaction once, and announced to live servers.
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import express from "express";
 
-// Baca file .env saat dijalankan di komputer (di Vercel pakai Environment Variables)
-try {
-  process.loadEnvFile();
-} catch {}
+const UNIVERSE = "10791830989"; // [RELAPSE] Somewhere We Belong
+const TOTALS = "SupporterTotals_v1"; // <userId> -> rupiah, read by SupporterService
+const SEEN = "SupporterSeen_v1"; // <hashed transaction id> -> rupiah
+const TOPIC = "Supporters";
 
-const express = require("express");
-const crypto = require("crypto");
-const app = express();
+const reply = (status, body) => ({ status, body });
+// one way to recognise BagiBagi is enough: ?secret=WEBHOOK_SECRET in the address, or its signature
+const missing = () => [
+  ...(process.env.ROBLOX_API_KEY ? [] : ["ROBLOX_API_KEY"]),
+  ...(process.env.WEBHOOK_SECRET || process.env.BAGIBAGI_WEBHOOK_TOKEN ? [] : ["WEBHOOK_SECRET"]),
+];
 
-app.use(express.json());
+function cloud(method, path, body) {
+  return fetch(`https://apis.roblox.com/cloud/v2/universes/${UNIVERSE}${path}`, {
+    method,
+    headers: { "x-api-key": process.env.ROBLOX_API_KEY, "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(8000),
+  });
+}
+const entries = (store) => `/ordered-data-stores/${store}/scopes/global/entries`;
 
-// Semua request POST wajib membawa ?secret=WEBHOOK_SECRET (anti donasi palsu)
-app.use((req, res, next) => {
-  if (req.method !== "POST") return next();
+function secretMatches(given) {
+  const expected = process.env.WEBHOOK_SECRET;
+  const hash = (text) => createHash("sha256").update(text).digest();
+  return Boolean(expected) && typeof given === "string" && timingSafeEqual(hash(given), hash(expected));
+}
 
-  const expected = Buffer.from(process.env.WEBHOOK_SECRET || "");
-  const given = Buffer.from(String(req.query.secret || ""));
+function signed(raw, body, header) {
+  const token = process.env.BAGIBAGI_WEBHOOK_TOKEN;
+  if (!token || !/^[a-f0-9]{64}$/i.test(header || "")) return false;
+  const given = Buffer.from(header, "hex");
+  // the exact bytes received, or the same JSON written compactly
+  return [raw, JSON.stringify(body)].some((text) =>
+    timingSafeEqual(given, createHmac("sha256", token).update(text).digest()));
+}
 
-  if (
-    expected.length === 0 ||
-    expected.length !== given.length ||
-    !crypto.timingSafeEqual(expected, given)
-  ) {
-    return res.status(401).json({ success: false, error: "Unauthorized" });
-  }
-  next();
-});
-
-// ============================================
-// KONFIGURASI - SESUAIKAN DENGAN SETTING KAMU
-// ============================================
-const CONFIG = {
-  // Roblox Open Cloud API Key (buat di https://create.roblox.com/credentials)
-  // Pastikan API Key punya permission: messaging-service:publish
-  ROBLOX_API_KEY: process.env.ROBLOX_API_KEY,
-
-  // Universe ID dari game kamu (bukan Place ID!)
-  UNIVERSE_ID: process.env.UNIVERSE_ID,
-
-  // Topic name untuk MessagingService (harus sama dengan di Roblox script)
-  MESSAGING_TOPIC: "DonationNotif",
-};
-
-// ============================================
-// ROBLOX MESSAGING SERVICE API - DIRECT SEND
-// ============================================
-async function sendToRoblox(donation) {
-  const url = `https://apis.roblox.com/messaging-service/v1/universes/${CONFIG.UNIVERSE_ID}/topics/${CONFIG.MESSAGING_TOPIC}`;
-
-  const payload = {
-    message: JSON.stringify({
-      platform: donation.platform,
-      donatorName: donation.donatorName,
-      amount: donation.amount,
-      message: donation.message,
-      timestamp: Date.now(),
-    }),
-  };
-
-  console.log(`[ROBLOX] 📤 Sending to MessagingService...`);
-  console.log(`[ROBLOX] URL: ${url}`);
-  console.log(`[ROBLOX] Payload:`, JSON.stringify(payload, null, 2));
-
-  try {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "x-api-key": CONFIG.ROBLOX_API_KEY,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (response.ok) {
-      console.log(
-        `[ROBLOX] ✅ SUCCESS - Sent to Roblox:`,
-        donation.donatorName,
-        "Rp",
-        donation.amount,
-      );
-      return { success: true, status: response.status };
-    } else {
-      const errorText = await response.text();
-      console.error(`[ROBLOX] ❌ FAILED - Status:`, response.status, errorText);
-      return { success: false, status: response.status, error: errorText };
+// Donors type their Roblox username as the name. "Seseorang" is BagiBagi's hidden donor.
+// Returns 0 when nobody has that username: the donation is then thanked as "Someone".
+async function userIdOf(typed) {
+  const name = String(typed ?? "").trim().replace(/^@/, "");
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(name) || name.toLowerCase() === "seseorang") return 0;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch("https://users.roblox.com/v1/usernames/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ usernames: [name], excludeBannedUsers: true }),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) throw new Error("username lookup answered " + res.status);
+      return (await res.json()).data[0]?.id ?? 0;
+    } catch (err) {
+      if (attempt === 3) throw err;
     }
-  } catch (error) {
-    console.error(`[ROBLOX] ❌ ERROR:`, error.message);
-    return { success: false, error: error.message };
   }
 }
 
-// ============================================
-// WEBHOOK: SAWERIA
-// ============================================
-app.post("/webhook/saweria", async (req, res) => {
-  console.log("\n[SAWERIA] ========== NEW DONATION ==========");
-  console.log("[SAWERIA] Raw payload:", JSON.stringify(req.body, null, 2));
+async function donation(raw, signature, secret) {
+  if (missing().length) return reply(500, { error: "not set: " + missing().join(", ") });
 
-  const body = req.body;
-
-  const donatorName =
-    body.donator_name ||
-    body.donatorName ||
-    body.name ||
-    (body.data && body.data.donator_name) ||
-    "Donatur Anonim";
-
-  const amount =
-    body.amount_raw ||
-    body.amount ||
-    body.gross_amount ||
-    (body.data && body.data.amount) ||
-    0;
-
-  const message =
-    body.message || body.note || (body.data && body.data.message) || "";
-
-  console.log(
-    `[SAWERIA] Parsed - Name: ${donatorName}, Amount: ${amount}, Message: ${message}`,
-  );
-
-  if (!isNaN(amount) && amount > 0) {
-    const result = await sendToRoblox({
-      platform: "saweria",
-      donatorName,
-      amount: Number(amount),
-      message,
-    });
-
-    res.json({ success: true, platform: "saweria", roblox: result });
-  } else {
-    console.log("[SAWERIA] ⚠️ Invalid donation data, skipped");
-    res.json({ success: false, platform: "saweria", error: "Invalid amount" });
+  let body;
+  try { body = JSON.parse(raw); } catch { return reply(400, { error: "not JSON" }); }
+  if (!body || typeof body !== "object") return reply(400, { error: "not an object" });
+  if (!secretMatches(secret) && !signed(raw, body, signature)) {
+    console.warn("Refused: wrong secret or signature");
+    return reply(401, { error: "wrong secret or signature" });
   }
-});
+  const amount = Math.round(Number(body.amount));
+  if (!body.transaction_id || !(amount > 0 && amount <= 1e9))
+    return reply(400, { error: "bad transaction_id or amount" });
+  const id = createHash("sha256").update(String(body.transaction_id)).digest("hex").slice(0, 40);
 
-// ============================================
-// WEBHOOK: SOCIABUZZ
-// ============================================
-app.post("/webhook/sociabuzz", async (req, res) => {
-  console.log("\n[SOCIABUZZ] ========== NEW DONATION ==========");
-  console.log("[SOCIABUZZ] Raw payload:", JSON.stringify(req.body, null, 2));
+  try {
+    const userId = await userIdOf(body.name);
 
-  const body = req.body;
-
-  const donatorName =
-    (typeof body.supporter === "string" && body.supporter.trim().length > 0
-      ? body.supporter.trim()
-      : null) ||
-    body.supporter_name ||
-    body.name ||
-    body.donator_name ||
-    (body.user && body.user.name) ||
-    "Donatur Anonim";
-
-  const amount =
-    body.amount_raw ||
-    body.amount ||
-    body.amount_settled ||
-    body.total ||
-    body.nominal ||
-    0;
-
-  const message =
-    body.message ||
-    body.note ||
-    body.comment ||
-    (body.content && body.content.title) ||
-    "";
-
-  console.log(
-    `[SOCIABUZZ] Parsed - Name: ${donatorName}, Amount: ${amount}, Message: ${message}`,
-  );
-
-  if (!isNaN(amount) && amount > 0) {
-    const result = await sendToRoblox({
-      platform: "sociabuzz",
-      donatorName,
-      amount: Number(amount),
-      message,
-    });
-
-    res.json({ success: true, platform: "sociabuzz", roblox: result });
-  } else {
-    console.log("[SOCIABUZZ] ⚠️ Invalid donation data, skipped");
-    res.json({
-      success: false,
-      platform: "sociabuzz",
-      error: "Invalid amount",
-    });
+    // creating the same entry twice is refused, so a repeated call can't count twice
+    const created = await cloud("POST", `${entries(SEEN)}?id=${id}`, { value: amount });
+    if (!created.ok) {
+      if ((await cloud("GET", `${entries(SEEN)}/${id}`)).ok) return reply(200, { ok: true, duplicate: true });
+      throw new Error("Roblox refused the transaction entry: " + created.status);
+    }
+    if (userId) {
+      const added = await cloud("POST", `${entries(TOTALS)}/${userId}:increment`, { amount });
+      if (!added.ok) {
+        await cloud("DELETE", `${entries(SEEN)}/${id}`); // lets a repeated call try again
+        throw new Error("Roblox refused the total: " + added.status);
+      }
+    }
+    // only a thank-you on screen: the total is already safe if this fails
+    const sent = await cloud("POST", ":publishMessage", { topic: TOPIC, message: JSON.stringify({ userId, amount }) })
+      .catch((err) => ({ ok: false, status: err.message }));
+    if (!sent.ok) console.warn("Thank-you not sent to the game:", sent.status);
+    return reply(200, { ok: true, duplicate: false });
+  } catch (err) {
+    console.error("NOT SAVED", JSON.stringify({ transaction: body.transaction_id, amount }), err.message);
+    return reply(500, { error: "not saved" });
   }
+}
+
+const app = express();
+
+// the body is kept as plain text, because the signature is made from the exact text
+app.post("/webhook/bagibagi", express.text({ type: () => true, limit: "100kb" }), async (req, res) => {
+  const raw = typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? null);
+  const { status, body } = await donation(raw, req.get("x-bagibagi-signature"), req.query.secret);
+  res.status(status).json(body);
 });
 
-// ============================================
-// WEBHOOK: BAGIBAGI
-// ============================================
-app.post("/webhook/bagibagi", async (req, res) => {
-  console.log("\n[BAGIBAGI] ========== NEW DONATION ==========");
-  console.log("[BAGIBAGI] Raw payload:", JSON.stringify(req.body, null, 2));
-
-  const body = req.body;
-
-  const donatorName =
-    body.donor_name ||
-    body.donator_name ||
-    body.name ||
-    body.supporter_name ||
-    "Donatur Anonim";
-
-  const amount =
-    body.amount || body.donation_amount || body.total || body.nominal || 0;
-
-  const message = body.message || body.note || body.support_message || "";
-
-  console.log(
-    `[BAGIBAGI] Parsed - Name: ${donatorName}, Amount: ${amount}, Message: ${message}`,
-  );
-
-  if (!isNaN(amount) && amount > 0) {
-    const result = await sendToRoblox({
-      platform: "bagibagi",
-      donatorName,
-      amount: Number(amount),
-      message,
-    });
-
-    res.json({ success: true, platform: "bagibagi", roblox: result });
-  } else {
-    console.log("[BAGIBAGI] ⚠️ Invalid donation data, skipped");
-    res.json({ success: false, platform: "bagibagi", error: "Invalid amount" });
-  }
+// Opening the address in a browser shows whether the setup is complete (never the values).
+app.get(["/", "/webhook/bagibagi"], (req, res) => {
+  res.json({ service: "relapse-supporters", missing: missing() });
 });
 
-// ============================================
-// WEBHOOK: UNIVERSAL (Auto-detect platform)
-// ============================================
-app.post("/webhook", async (req, res) => {
-  console.log("\n[UNIVERSAL] ========== NEW DONATION ==========");
-  console.log("[UNIVERSAL] Raw payload:", JSON.stringify(req.body, null, 2));
+app.listen(process.env.PORT || 3000);
 
-  const body = req.body;
-
-  // Auto-detect platform
-  let platform = "unknown";
-  if (body.donator_name || (body.data && body.data.donator_name)) {
-    platform = "saweria";
-  } else if (body.supporter || body.supporter_name || body.amount_settled) {
-    platform = "sociabuzz";
-  } else if (body.donor_name || body.support_message) {
-    platform = "bagibagi";
-  }
-
-  // Parse universal
-  const donatorName =
-    body.supporter ||
-    body.supporter_name ||
-    body.donator_name ||
-    body.donor_name ||
-    body.name ||
-    (body.user && body.user.name) ||
-    (body.data && body.data.donator_name) ||
-    "Donatur Anonim";
-
-  const amount =
-    body.amount_raw ||
-    body.amount ||
-    body.amount_settled ||
-    body.gross_amount ||
-    body.donation_amount ||
-    body.total ||
-    body.nominal ||
-    (body.data && body.data.amount) ||
-    0;
-
-  const message =
-    body.message ||
-    body.note ||
-    body.comment ||
-    body.support_message ||
-    (body.content && body.content.title) ||
-    (body.data && body.data.message) ||
-    "";
-
-  console.log(
-    `[UNIVERSAL] Detected: ${platform} - Name: ${donatorName}, Amount: ${amount}, Message: ${message}`,
-  );
-
-  if (!isNaN(amount) && amount > 0) {
-    const result = await sendToRoblox({
-      platform,
-      donatorName: String(donatorName).trim(),
-      amount: Number(amount),
-      message: String(message),
-    });
-
-    res.json({ success: true, platform, roblox: result });
-  } else {
-    console.log("[UNIVERSAL] ⚠️ Invalid donation data, skipped");
-    res.json({ success: false, platform, error: "Invalid amount" });
-  }
-});
-
-// ============================================
-// TEST ENDPOINT - Untuk testing manual
-// ============================================
-app.post("/test", async (req, res) => {
-  console.log("\n[TEST] ========== TEST DONATION ==========");
-
-  const { donatorName, amount, message, platform } = req.body;
-
-  const result = await sendToRoblox({
-    platform: platform || "test",
-    donatorName: donatorName || "Test User",
-    amount: Number(amount) || 10000,
-    message: message || "Test donation",
-  });
-
-  res.json({ success: true, platform: "test", roblox: result });
-});
-
-// ============================================
-// STATUS ENDPOINTS
-// ============================================
-app.get("/health", (req, res) => {
-  res.json({
-    status: "ok",
-    timestamp: new Date().toISOString(),
-    platforms: ["saweria", "sociabuzz", "bagibagi"],
-    mode: "direct-send (no queue)",
-  });
-});
-
-app.get("/", (req, res) => {
-  res.json({
-    name: "Multi-Platform Donation Server",
-    version: "2.1.0",
-    description:
-      "Saweria, Sociabuzz, BagiBagi → Roblox MessagingService (Direct Send)",
-    endpoints: {
-      webhooks: {
-        saweria: "POST /webhook/saweria",
-        sociabuzz: "POST /webhook/sociabuzz",
-        bagibagi: "POST /webhook/bagibagi",
-        universal: "POST /webhook (auto-detect)",
-      },
-      test: "POST /test",
-      health: "GET /health",
-    },
-    config: {
-      topic: CONFIG.MESSAGING_TOPIC,
-      universeId: CONFIG.UNIVERSE_ID,
-    },
-  });
-});
-
-// ============================================
-// START SERVER
-// ============================================
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log("");
-  console.log("🚀 ===============================================");
-  console.log("🚀 Multi-Platform Donation Server v2.1");
-  console.log("🚀 Mode: Direct Send (No Queue)");
-  console.log("🚀 ===============================================");
-  console.log(`📡 Server running on port ${PORT}`);
-  console.log("");
-  console.log("📋 Webhook Endpoints:");
-  console.log("   • Saweria:    POST /webhook/saweria");
-  console.log("   • Sociabuzz:  POST /webhook/sociabuzz");
-  console.log("   • BagiBagi:   POST /webhook/bagibagi");
-  console.log("   • Universal:  POST /webhook");
-  console.log("   • Test:       POST /test");
-  console.log("");
-  console.log("🎮 Roblox MessagingService:");
-  console.log(`   • Topic: ${CONFIG.MESSAGING_TOPIC}`);
-  console.log(`   • Universe ID: ${CONFIG.UNIVERSE_ID}`);
-  console.log("");
-  console.log("✅ Ready to receive donations!");
-  console.log("🚀 ===============================================");
-});
-
-module.exports = app;
+export default app;

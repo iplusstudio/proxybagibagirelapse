@@ -1,116 +1,54 @@
-# 🎮 Multi-Platform Donation Server v2.0
+# Server donasi BagiBagi → Roblox
 
-Server untuk mengintegrasikan **Saweria**, **Sociabuzz**, dan **BagiBagi** dengan Roblox game menggunakan **MessagingService** (Real-time Push Notification).
+Alurnya: donasi BagiBagi → server ini di Vercel → DataStore game → papan Supporters di game.
 
-## ✨ Fitur Baru
+**Token dan API key jangan pernah ditulis di `server.js`, di repo ini, atau di chat.** Tempatnya hanya di Vercel.
 
-- ✅ Support 3 platform donasi (Saweria, Sociabuzz, BagiBagi)
-- ✅ **Push notification** ke Roblox via MessagingService API (tidak perlu polling!)
-- ✅ Auto-detect platform dari webhook payload
-- ✅ Queue system untuk handle multiple donations
-- ✅ Legacy polling endpoint (backwards compatible)
+## 1. API key Roblox
+1. Buka https://create.roblox.com/dashboard/credentials, lalu buat API key baru.
+2. Tambahkan dua izin, keduanya untuk game kamu:
+   - **ordered-data-stores**: read dan write
+   - **universe-messaging-service**: publish
+3. Di bagian IP, izinkan `0.0.0.0/0`, karena alamat IP Vercel berubah-ubah.
+4. Kalau key punya tanggal kedaluwarsa, donasi berhenti tercatat setelah tanggal itu.
 
-## 📋 Setup
+## 2. Environment Variables di Vercel
+Project > Settings > Environment Variables, untuk Production:
 
-### 1. Konfigurasi Roblox Open Cloud API
+| Name | Value |
+|---|---|
+| `WEBHOOK_SECRET` | Kata sandi acak buatanmu sendiri, hanya huruf dan angka, minimal 32 karakter |
+| `ROBLOX_API_KEY` | API key dari langkah 1 |
 
-1. Buka https://create.roblox.com/credentials
-2. Klik **Create API Key**
-3. Beri nama: `DonationServer`
-4. Tambahkan permission:
-   - **Access Permission**: Pilih Experience kamu
-   - **API System**: `universe-messaging-service` → centang `publish`
-5. Klik **Create** dan catat API Key
-6. Catat juga **Universe ID** dari game kamu (Game Settings > Security)
+Setelah mengubah nilai, buka Deployments > menu tiga titik > **Redeploy**.
 
-### 2. Environment Variables di Railway/Vercel
+## 3. Cek
+Buka `https://proxybagibagirelapse.vercel.app/webhook/bagibagi` di browser.
 
-```env
-ROBLOX_API_KEY=your_api_key_here
-UNIVERSE_ID=your_universe_id_here
-```
+| Yang muncul | Artinya |
+|---|---|
+| `"missing":[]` | Siap |
+| `"missing":["..."]` | Nama yang disebut belum diisi di Vercel, atau belum Redeploy |
+| `Cannot GET` | Masih kode lama |
 
-### 3. Deploy & Set Webhook URLs
+## 4. BagiBagi
+Custom Webhook URL: `https://proxybagibagirelapse.vercel.app/webhook/bagibagi?secret=ISI_WEBHOOK_SECRET`
 
-Deploy server lalu set webhook URL di masing-masing platform:
+Alamat lengkap ini rahasia, karena berisi kata sandinya.
 
-| Platform | Webhook URL |
-|----------|-------------|
-| Saweria | `https://your-server.com/webhook/saweria` |
-| Sociabuzz | `https://your-server.com/webhook/sociabuzz` |
-| BagiBagi | `https://your-server.com/webhook/bagibagi` |
-| Universal | `https://your-server.com/webhook` (auto-detect) |
+Cara lain tanpa secret di alamat: isi `BAGIBAGI_WEBHOOK_TOKEN` di Vercel dengan Webhook Token BagiBagi. Server menerima salah satunya.
 
-## 🔧 API Endpoints
+## 5. Tes
+Publish game, lalu saat ada orang di game yang live, donasi nominal terkecil dengan **nama = username Roblox kamu**.
 
-### Webhooks (POST)
-- `/webhook/saweria` - Saweria donations
-- `/webhook/sociabuzz` - Sociabuzz donations
-- `/webhook/bagibagi` - BagiBagi donations
-- `/webhook` - Universal (auto-detect platform)
+| Gejala | Artinya |
+|---|---|
+| Log Vercel: 401 / Refused | `secret` di alamat webhook BagiBagi tidak sama dengan `WEBHOOK_SECRET` di Vercel |
+| Log Vercel: NOT SAVED ... 401 atau 403 | API key salah, kedaluwarsa, atau izinnya kurang |
+| "Someone supported us" | Donatur anonim atau namanya bukan username Roblox. Tidak masuk papan |
 
-### Status (GET)
-- `/health` - Health check
-- `/queue-status` - Queue status
-- `/check-donations` - Legacy polling
-
-## 🎮 Roblox Script
-
-Gunakan `MessagingService:SubscribeAsync` untuk menerima notifikasi:
-
-```lua
-local MessagingService = game:GetService("MessagingService")
-local HttpService = game:GetService("HttpService")
-
-MessagingService:SubscribeAsync("DonationNotif", function(message)
-    local data = HttpService:JSONDecode(message.Data)
-    
-    print("Platform:", data.platform)    -- saweria/sociabuzz/bagibagi
-    print("Donator:", data.donatorName)
-    print("Amount:", data.amount)
-    print("Message:", data.message)
-    
-    -- Process donation...
-end)
-```
-
-## 📦 Data Format
-
-```json
-{
-    "platform": "saweria|sociabuzz|bagibagi",
-    "donatorName": "Nama Donatur",
-    "amount": 50000,
-    "message": "Pesan donasi",
-    "timestamp": 1706612400000
-}
-```
-
-## 🚀 Quick Start
-
-```bash
-# Install dependencies
-npm install
-
-# Run locally
-npm start
-
-# Server akan berjalan di http://localhost:3000
-```
-
-## 📝 Files
-
-```
-backend/
-├── server.js      # Main server (multi-platform + MessagingService)
-├── package.json
-└── README.md
-
-ServerScriptService/BagiBagi/
-└── DonationHandler.lua  # Roblox script dengan MessagingService
-```
-
----
-
-**Versi sebelumnya** menggunakan polling (Roblox request ke server setiap X detik).
-**Versi baru** menggunakan push notification (Server kirim langsung ke Roblox saat ada donasi).
+## Lain-lain
+- Menghapus nama dari papan: hapus entri dengan user ID orang itu di data store `SupporterTotals_v1`.
+- Mematikan papan: ubah `Enabled` jadi `false` di `ServerScriptService.SupporterConfig`, lalu publish.
+- Jangan memasang link, QR code, atau nama situs donasi di dalam game, dan jangan memberi hadiah untuk donatur. Papan ini tetap berisiko menurut aturan Roblox walau keduanya dipatuhi.
+- Paket gratis Vercel hanya untuk pemakaian non-komersial.
